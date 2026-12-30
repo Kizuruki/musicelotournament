@@ -550,6 +550,12 @@
             <div class="row" style="margin-top:4px;">
                 <button id="btnRdSystem" class="secondary">Using OLD RD/K system — switch to new</button>
             </div>
+            <!-- TEMPORARY: bulk title/artist import. Safe to delete this block and its script once used. -->
+            <p class="muted" style="margin-top:10px;">Bulk rename (temporary). Paste one song per line: <code>videoID [Tab] Title [Tab] Artist1, Artist2</code>. Only titles and artists change — Elo, RD and MP stay the same. A blank title or artist keeps the current one.</p>
+            <textarea id="bulkRenameInput" rows="5" style="width:100%;margin-top:4px;font-family:monospace;font-size:12px;" placeholder="Kc0-AC3sUKc&#9;熱異常 (Cover)&#9;Iyowa, Suisoh"></textarea>
+            <div class="row" style="margin-top:4px;">
+                <button id="btnBulkRename" class="secondary">Apply titles &amp; artists</button>
+            </div>
         </section>
 
         <section class="card">
@@ -2483,6 +2489,44 @@
         document.getElementById('btnSyncSheetNow').addEventListener('click', () => {
             sheetAvailable = null;
             pushSheetSync();
+        });
+
+        // TEMPORARY: bulk title/artist import (matches songs by video ID)
+        document.getElementById('btnBulkRename').addEventListener('click', () => {
+            const box = document.getElementById('bulkRenameInput');
+            const lines = box.value.split(/\r?\n/).filter(l => l.trim());
+            if (!lines.length) { alert('Paste some lines first.'); return; }
+
+            const byId = new Map(state.songs.map(s => [s.id, s]));
+            const updates = [], notFound = [], badLines = [];
+            for (const line of lines) {
+                const parts = line.split('\t');
+                const id = (parts[0] || '').trim();
+                if (!id || parts.length < 2) { badLines.push(line); continue; }
+                const song = byId.get(id);
+                if (!song) { notFound.push(id); continue; }
+                updates.push({ song, title: (parts[1] || '').trim(), artist: (parts[2] || '').trim() });
+            }
+            if (!updates.length) {
+                alert(`Nothing to update.\nNot found: ${notFound.length}\nUnreadable lines: ${badLines.length} (are the columns separated by Tabs?)`);
+                return;
+            }
+            const changed = updates.filter(u => (u.title && u.title !== u.song.title) || (u.artist && u.artist !== u.song.channel));
+            if (!confirm(`Update ${changed.length} song(s)?` +
+                (notFound.length ? `\n${notFound.length} video ID(s) aren't in your list and will be skipped.` : '') +
+                (badLines.length ? `\n${badLines.length} line(s) couldn't be read and will be skipped.` : ''))) return;
+
+            for (const u of changed) {
+                if (u.title) u.song.title = u.title;
+                if (u.artist) u.song.channel = u.artist;
+            }
+            saveState();
+            renderRankings(); updateStatus();
+            try { renderCurrentMatch(); } catch (e) { }
+            sheetAvailable = null;
+            pushSheetSync();
+            box.value = '';
+            alert(`Updated ${changed.length} song(s).` + (notFound.length ? `\nSkipped (not found): ${notFound.join(', ')}` : ''));
         });
 
         // ─────────────────────────────────────────────────────────────────────────────
