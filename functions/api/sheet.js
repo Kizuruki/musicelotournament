@@ -89,32 +89,160 @@ export async function onRequestPost({ request, env }) {
   }
 
   const sheetName = env.GOOGLE_SHEET_NAME || 'Sheet1';
-  const lastRow = rows.length + 1; // +1 for header row
-  // Column I carries the artist/channel name stored per song in the app.
-  const range = `${sheetName}!A2:I${lastRow}`;
-  const values = rows.map(r => [
-    r.rank, r.id, r.title, r.url, r.elo, r.rd, r.matchesPlayed, r.eliminated ? 'y' : 'n',
-    r.channel || ''
-  ]);
+  const api = `https://sheets.googleapis.com/v4/spreadsheets/${env.GOOGLE_SHEET_ID}`;
+  const authHeaders = { 'Authorization': `Bearer ${accessToken}`, 'Content-Type': 'application/json' };
 
-  const sheetsRes = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${env.GOOGLE_SHEET_ID}/values/${encodeURIComponent(range)}?valueInputOption=RAW`,
-    {
-      method: 'PUT',
-      headers: {
-        'Authorization': `Bearer ${accessToken}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({ values })
-    }
+  // 1. Look up the tab's numeric id, size and existing conditional formats
+  const metaRes = await fetch(
+    `${api}?fields=${encodeURIComponent('sheets(properties(sheetId,title,gridProperties(rowCount)),conditionalFormats)')}`,
+    { headers: authHeaders }
   );
+  if (!metaRes.ok) return new Response('Sheets API error: ' + await metaRes.text(), { status: 502 });
+  const meta = await metaRes.json();
+  const tab = (meta.sheets || []).find(s => s.properties.title === sheetName);
+  if (!tab) return new Response(`No tab named "${sheetName}" in the sheet`, { status: 502 });
 
-  if (!sheetsRes.ok) {
-    const errText = await sheetsRes.text();
-    return new Response('Sheets API error: ' + errText, { status: 502 });
-  }
+  // 2. Write the header + one row per song (USER_ENTERED so IMAGE/HYPERLINK work)
+  const lastRow = rows.length + 1; // +1 for header row
+  const values = [SHEET_HEADER, ...rows.map(songRow)];
+  const writeRes = await fetch(
+    `${api}/values/${encodeURIComponent(`${sheetName}!A1:I${lastRow}`)}?valueInputOption=USER_ENTERED`,
+    { method: 'PUT', headers: authHeaders, body: JSON.stringify({ values }) }
+  );
+  if (!writeRes.ok) return new Response('Sheets API error: ' + await writeRes.text(), { status: 502 });
 
-  return new Response(JSON.stringify({ ok: true, rows: rows.length }), {
+  // 3. Apply the layout. If this fails the data is still saved, so report it but don't error.
+  const formatRes = await fetch(`${api}:batchUpdate`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ requests: formatRequests(tab, lastRow) })
+  });
+  const formatError = formatRes.ok ? null : await formatRes.text();
+
+  return new Response(JSON.stringify({ ok: true, rows: rows.length, formatError }), {
     headers: { 'Content-Type': 'application/json' }
   });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SHEET LAYOUT
+// ─────────────────────────────────────────────────────────────────────────────
+// Row height in pixels. 42 ≈ 22 songs per laptop screen.
+// 48 = roomier, bigger thumbnails (~19 songs); 36 = compact (~26 songs).
+const ROW_HEIGHT = 42;
+
+const SHEET_HEADER = ['#', '', 'Title', 'Artist', 'Elo', '±RD', 'MP', 'Status', 'Video ID'];
+
+// Column widths in pixels, A..I. The thumbnail column is 16:9 to the row height.
+const COLUMN_WIDTHS = [44, Math.round(ROW_HEIGHT * 16 / 9) + 6, 320, 170, 62, 52, 44, 112, 100];
+
+const rgb = (hex) => ({
+  red: parseInt(hex.slice(1, 3), 16) / 255,
+  green: parseInt(hex.slice(3, 5), 16) / 255,
+  blue: parseInt(hex.slice(5, 7), 16) / 255
+});
+
+// Text that starts with = + - @ would be read as a formula; a leading ' keeps it as text.
+const asText = (v) => {
+  const s = String(v ?? '');
+  return /^[=+\-@]/.test(s) ? "'" + s : s;
+};
+// Inside a formula string, a " has to be written as ""
+const q = (v) => String(v ?? '').replace(/"/g, '""');
+
+function statusText(r) {
+  if (r.prelim && !r.eliminated) return 'Prelim';
+  if (!r.eliminated) return 'Alive';
+  if (r.eliminatedStage === 0) return 'Out – Prelims';
+  if (typeof r.eliminatedStage === 'number') return 'Out – Stage ' + r.eliminatedStage;
+  return 'Out';
+}
+
+function songRow(r) {
+  const id = /^[A-Za-z0-9_-]{6,20}$/.test(r.id || '') ? r.id : '';
+  const url = r.url || (id ? `https://www.youtube.com/watch?v=${id}` : '');
+  const thumb = id ? `=IMAGE("https://i.ytimg.com/vi/${id}/mqdefault.jpg", 1)` : '';
+  const title = url ? `=HYPERLINK("${q(url)}", "${q(r.title)}")` : asText(r.title);
+  return [r.rank, thumb, title, asText(r.channel), r.elo, r.rd, r.matchesPlayed, statusText(r), asText(r.id)];
+}
+
+function formatRequests(tab, lastRow) {
+  const sheetId = tab.properties.sheetId;
+  const rowCount = tab.properties.gridProperties.rowCount;
+  const col = (c, extra = {}) => ({ sheetId, startRowIndex: 1, startColumnIndex: c, endColumnIndex: c + 1, ...extra });
+  const body = { sheetId, startRowIndex: 1, startColumnIndex: 0, endColumnIndex: 9 };
+  const cell = (range, fmt, fields) => ({ repeatCell: { range, cell: { userEnteredFormat: fmt }, fields } });
+
+  const base = { verticalAlignment: 'MIDDLE', wrapStrategy: 'CLIP', textFormat: { fontFamily: 'Roboto', fontSize: 10, foregroundColor: rgb('#1f2937') } };
+  const center = { ...base, horizontalAlignment: 'CENTER' };
+
+  const requests = [
+    // Freeze the header and the rank + thumbnail columns; hide gridlines for a cleaner look
+    { updateSheetProperties: {
+        properties: { sheetId, gridProperties: { frozenRowCount: 1, frozenColumnCount: 2, hideGridlines: true } },
+        fields: 'gridProperties(frozenRowCount,frozenColumnCount,hideGridlines)' } },
+
+    // Column widths, and hide the raw Video ID column
+    ...COLUMN_WIDTHS.map((px, i) => ({ updateDimensionProperties: {
+        range: { sheetId, dimension: 'COLUMNS', startIndex: i, endIndex: i + 1 },
+        properties: { pixelSize: px, hiddenByUser: i === 8 }, fields: 'pixelSize,hiddenByUser' } })),
+
+    // Row heights
+    { updateDimensionProperties: { range: { sheetId, dimension: 'ROWS', startIndex: 0, endIndex: 1 },
+        properties: { pixelSize: 34 }, fields: 'pixelSize' } },
+    { updateDimensionProperties: { range: { sheetId, dimension: 'ROWS', startIndex: 1, endIndex: Math.max(rowCount, lastRow) },
+        properties: { pixelSize: ROW_HEIGHT }, fields: 'pixelSize' } },
+
+    // Header row: dark bar, white bold text
+    cell({ sheetId, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 9 }, {
+      backgroundColor: rgb('#111827'), verticalAlignment: 'MIDDLE', horizontalAlignment: 'CENTER',
+      textFormat: { fontFamily: 'Roboto', fontSize: 10, bold: true, foregroundColor: rgb('#ffffff') }
+    }, 'userEnteredFormat(backgroundColor,verticalAlignment,horizontalAlignment,textFormat)'),
+
+    // Body defaults, then per-column styles
+    cell(body, { ...base, backgroundColor: rgb('#ffffff') }, 'userEnteredFormat(backgroundColor,verticalAlignment,wrapStrategy,textFormat,horizontalAlignment,numberFormat)'),
+    cell(col(0), { ...center, textFormat: { ...base.textFormat, bold: true, foregroundColor: rgb('#6b7280') } }, 'userEnteredFormat(horizontalAlignment,textFormat)'),
+    cell(col(1), center, 'userEnteredFormat(horizontalAlignment)'),
+    cell(col(2), { textFormat: { ...base.textFormat, fontSize: 11, bold: true, foregroundColor: rgb('#111827'), underline: false } }, 'userEnteredFormat.textFormat'),
+    cell(col(3), { textFormat: { ...base.textFormat, foregroundColor: rgb('#6b7280') } }, 'userEnteredFormat.textFormat'),
+    cell(col(4), { ...center, numberFormat: { type: 'NUMBER', pattern: '0.0' }, textFormat: { ...base.textFormat, bold: true } }, 'userEnteredFormat(horizontalAlignment,numberFormat,textFormat)'),
+    cell(col(5), { ...center, numberFormat: { type: 'NUMBER', pattern: '"±"0' }, textFormat: { ...base.textFormat, foregroundColor: rgb('#6b7280') } }, 'userEnteredFormat(horizontalAlignment,numberFormat,textFormat)'),
+    cell(col(6), { ...center, numberFormat: { type: 'NUMBER', pattern: '0' }, textFormat: { ...base.textFormat, foregroundColor: rgb('#6b7280') } }, 'userEnteredFormat(horizontalAlignment,numberFormat,textFormat)'),
+    cell(col(7), { ...center, textFormat: { ...base.textFormat, fontSize: 9 } }, 'userEnteredFormat(horizontalAlignment,textFormat)'),
+  ];
+
+  // Clear leftover rows if the list got shorter
+  if (rowCount > lastRow) {
+    requests.push({ updateCells: { range: { sheetId, startRowIndex: lastRow, endRowIndex: rowCount, startColumnIndex: 0, endColumnIndex: 9 }, fields: 'userEnteredValue' } });
+  }
+
+  // Replace this tab's conditional formats (delete highest index first so indexes stay valid)
+  const oldRules = (tab.conditionalFormats || []).length;
+  for (let i = oldRules - 1; i >= 0; i--) requests.push({ deleteConditionalFormatRule: { sheetId, index: i } });
+
+  const rule = (ranges, formula, format) => ({ ranges, booleanRule: {
+    condition: { type: 'CUSTOM_FORMULA', values: [{ userEnteredValue: formula }] }, format } });
+  const medal = (n, bg, fg) => rule([col(0)], `=$A2=${n}`, { backgroundColor: rgb(bg), textFormat: { bold: true, foregroundColor: rgb(fg) } });
+
+  // Earlier rules win when two match the same cell
+  const rules = [
+    medal(1, '#fde68a', '#92400e'),   // gold
+    medal(2, '#e5e7eb', '#374151'),   // silver
+    medal(3, '#fed7aa', '#9a3412'),   // bronze
+    // Status pill colours
+    rule([col(7)], '=$H2="Alive"',  { backgroundColor: rgb('#dcfce7'), textFormat: { bold: true, foregroundColor: rgb('#166534') } }),
+    rule([col(7)], '=$H2="Prelim"', { backgroundColor: rgb('#dbeafe'), textFormat: { bold: true, foregroundColor: rgb('#1e40af') } }),
+    // Eliminated songs: greyed out across the row
+    rule([body], '=LEFT($H2,3)="Out"', { backgroundColor: rgb('#f9fafb'), textFormat: { foregroundColor: rgb('#9ca3af') } }),
+    // Elo heat: red (low) → white → green (high)
+    { ranges: [col(4)], gradientRule: {
+        minpoint: { type: 'MIN', color: rgb('#fecaca') },
+        midpoint: { type: 'PERCENTILE', value: '50', color: rgb('#ffffff') },
+        maxpoint: { type: 'MAX', color: rgb('#bbf7d0') } } },
+    // Soft zebra stripes on the rest
+    rule([body], '=ISEVEN(ROW())', { backgroundColor: rgb('#f5f7fa') }),
+  ];
+  rules.forEach((r, index) => requests.push({ addConditionalFormatRule: { rule: r, index } }));
+
+  return requests;
 }

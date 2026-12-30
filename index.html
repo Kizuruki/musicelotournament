@@ -1043,7 +1043,9 @@
                         rd: Number(s.rd.toFixed(0)),
                         matchesPlayed: s.matchesPlayed,
                         eliminated: !!s.eliminated,
-                        channel: s.channel || ''   // artist name -> column I
+                        eliminatedStage: s.eliminatedStage ?? null,
+                        prelim: !!s.prelim,
+                        channel: s.channel || ''   // artist name -> column D
                     }));
 
                 const res = await fetch('/api/sheet', {
