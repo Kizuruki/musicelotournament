@@ -94,7 +94,7 @@ export async function onRequestPost({ request, env }) {
 
   // 1. Look up the tab's numeric id, size and existing conditional formats
   const metaRes = await fetch(
-    `${api}?fields=${encodeURIComponent('sheets(properties(sheetId,title,gridProperties(rowCount)),conditionalFormats)')}`,
+    `${api}?fields=${encodeURIComponent('sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)),conditionalFormats)')}`,
     { headers: authHeaders }
   );
   if (!metaRes.ok) return new Response('Sheets API error: ' + await metaRes.text(), { status: 502 });
@@ -124,7 +124,12 @@ export async function onRequestPost({ request, env }) {
   try { artistsError = await syncArtistsTab(api, authHeaders, meta, rows); }
   catch (e) { artistsError = String(e && e.message || e); }
 
-  return new Response(JSON.stringify({ ok: true, rows: rows.length, formatError, artistsError }), {
+  // 5. Rebuild the "Stats" tab the same way.
+  let statsError = null;
+  try { statsError = await syncStatsTab(api, authHeaders, meta, rows); }
+  catch (e) { statsError = String(e && e.message || e); }
+
+  return new Response(JSON.stringify({ ok: true, rows: rows.length, formatError, artistsError, statsError }), {
     headers: { 'Content-Type': 'application/json' }
   });
 }
@@ -256,19 +261,23 @@ function formatRequests(tab, lastRow) {
 // TOP ARTISTS TAB
 // ─────────────────────────────────────────────────────────────────────────────
 const ARTIST_TAB = 'Top Artists';
-const ARTIST_HEADER = ['#', '', 'Artist', 'Songs', 'Alive', 'Avg Elo', 'Score', 'Best song'];
-const ARTIST_WIDTHS = [44, Math.round(ROW_HEIGHT * 16 / 9) + 6, 220, 58, 52, 70, 70, 300];
+const ARTIST_HEADER = ['#', '', 'Artist', 'Songs', 'Alive', 'Avg Elo', 'Best Elo', 'Score', 'Best song'];
+const ARTIST_WIDTHS = [44, Math.round(ROW_HEIGHT * 16 / 9) + 6, 220, 58, 52, 70, 70, 70, 300];
 
 // How each song adds to its artists' score:
 //   - Elo is measured against your whole list: z = (Elo − median) / spread, where
 //     spread is how many Elo points separate the middle half of your songs.
 //     When Elo is tightly packed, a few points is a big z; when it's spread out,
 //     the same points count for less. So the weighting adapts to your list.
-//   - Each song is worth e^(z × SCORE_STEEPNESS) points. A song at the median
-//     Elo is worth 1 point; a much better song is worth a few points; a weak
-//     song still adds a little, so more songs never lowers a score.
+//   - Each song then adds points on a curve that is never negative, so another
+//     song can only ever help. Weak songs add almost nothing, a median song adds
+//     1 point, and above that each step up in Elo adds steadily more. With a
+//     median of 1002 and spread of 18: 970 = 0.04, 1000 = 0.9, 1020 = 3.1, 1040 = 6.2.
+//   - Average Elo is not part of the score, so having lots of songs is never a penalty.
 // Raise SCORE_STEEPNESS to favour a few great songs; lower it to favour having many.
-const SCORE_STEEPNESS = 0.75;
+const SCORE_STEEPNESS = 2;
+const songPoints = (elo, median, spread) =>
+  Math.log1p(Math.exp(((elo - median) / spread) * SCORE_STEEPNESS)) / Math.LN2;
 
 function quantile(sorted, p) {
   if (!sorted.length) return 0;
@@ -287,16 +296,17 @@ function artistStats(rows) {
     const elo = Number(r.elo);
     if (!Number.isFinite(elo)) continue;
     const names = [...new Set(String(r.channel || '').split(',').map(s => s.trim()).filter(Boolean))];
-    const points = Math.exp(((elo - median) / spread) * SCORE_STEEPNESS);
+    const points = songPoints(elo, median, spread);
     for (const name of names) {
       const key = name.toLowerCase();
       let a = byKey.get(key);
-      if (!a) { a = { name, songs: 0, alive: 0, eloSum: 0, score: 0, best: null }; byKey.set(key, a); }
+      if (!a) { a = { name, songs: 0, alive: 0, eloSum: 0, score: 0, best: null, worst: null }; byKey.set(key, a); }
       a.songs++;
       if (!r.eliminated) a.alive++;
       a.eloSum += elo;
       a.score += points;
       if (!a.best || elo > Number(a.best.elo)) a.best = r;
+      if (!a.worst || elo < Number(a.worst.elo)) a.worst = r;
     }
   }
   return [...byKey.values()].sort((a, b) =>
@@ -306,34 +316,53 @@ function artistStats(rows) {
 function artistRow(a, i) {
   const best = a.best || {};
   const id = /^[A-Za-z0-9_-]{6,20}$/.test(best.id || '') ? best.id : '';
-  const url = best.url || (id ? `https://www.youtube.com/watch?v=${id}` : '');
   const thumb = id ? `=IMAGE("https://i.ytimg.com/vi/${id}/mqdefault.jpg", 1)` : '';
-  const title = url ? `=HYPERLINK("${q(url)}", "${q(best.title)}")` : asText(best.title);
   return [i + 1, thumb, asText(a.name), a.songs, a.alive,
-    Math.round(a.eloSum / a.songs * 10) / 10, Math.round(a.score * 10) / 10, title];
+    round1(a.eloSum / a.songs), Number(best.elo), round1(a.score), songLink(best)];
+}
+
+const round1 = (n) => Math.round(n * 10) / 10;
+function songLink(r) {
+  const id = /^[A-Za-z0-9_-]{6,20}$/.test(r.id || '') ? r.id : '';
+  const url = r.url || (id ? `https://www.youtube.com/watch?v=${id}` : '');
+  return url ? `=HYPERLINK("${q(url)}", "${q(r.title)}")` : asText(r.title);
+}
+
+// Find a tab, or create it, and make sure it has enough rows and columns.
+// Returns { tab } or { error }.
+async function ensureTab(api, headers, meta, title, rowsNeeded, colsNeeded) {
+  let tab = (meta.sheets || []).find(s => s.properties.title === title);
+  const requests = [];
+  if (!tab) {
+    requests.push({ addSheet: { properties: { title, gridProperties: { rowCount: rowsNeeded + 50, columnCount: colsNeeded } } } });
+  } else {
+    const { sheetId, gridProperties: g } = tab.properties;
+    if (g.rowCount < rowsNeeded) {
+      requests.push({ appendDimension: { sheetId, dimension: 'ROWS', length: rowsNeeded - g.rowCount + 50 } });
+      g.rowCount = rowsNeeded + 50;
+    }
+    if (g.columnCount < colsNeeded) {
+      requests.push({ appendDimension: { sheetId, dimension: 'COLUMNS', length: colsNeeded - g.columnCount } });
+      g.columnCount = colsNeeded;
+    }
+  }
+  if (requests.length) {
+    const r = await fetch(`${api}:batchUpdate`, { method: 'POST', headers, body: JSON.stringify({ requests }) });
+    if (!r.ok) return { error: `Could not create/resize ${title} tab: ` + await r.text() };
+    if (!tab) tab = { properties: (await r.json()).replies[0].addSheet.properties, conditionalFormats: [] };
+  }
+  return { tab };
 }
 
 async function syncArtistsTab(api, headers, meta, rows) {
   const artists = artistStats(rows);
   const lastRow = artists.length + 1;
 
-  let tab = (meta.sheets || []).find(s => s.properties.title === ARTIST_TAB);
-  const pre = [];
-  if (!tab) {
-    pre.push({ addSheet: { properties: { title: ARTIST_TAB, gridProperties: { rowCount: Math.max(1000, lastRow + 50), columnCount: 8 } } } });
-  } else if (tab.properties.gridProperties.rowCount < lastRow) {
-    pre.push({ appendDimension: { sheetId: tab.properties.sheetId, dimension: 'ROWS', length: lastRow - tab.properties.gridProperties.rowCount + 50 } });
-  }
-  if (pre.length) {
-    const r = await fetch(`${api}:batchUpdate`, { method: 'POST', headers, body: JSON.stringify({ requests: pre }) });
-    if (!r.ok) return 'Could not create/resize Top Artists tab: ' + await r.text();
-    const j = await r.json();
-    if (!tab) tab = { properties: j.replies[0].addSheet.properties, conditionalFormats: [] };
-    else tab.properties.gridProperties.rowCount += pre[0].appendDimension.length;
-  }
+  const { tab, error } = await ensureTab(api, headers, meta, ARTIST_TAB, lastRow, ARTIST_HEADER.length);
+  if (error) return error;
 
   const values = [ARTIST_HEADER, ...artists.map(artistRow)];
-  const range = `'${ARTIST_TAB}'!A1:H${lastRow}`;
+  const range = `'${ARTIST_TAB}'!A1:I${lastRow}`;
   const w = await fetch(`${api}/values/${encodeURIComponent(range)}?valueInputOption=USER_ENTERED`,
     { method: 'PUT', headers, body: JSON.stringify({ values }) });
   if (!w.ok) return 'Could not write Top Artists: ' + await w.text();
@@ -347,7 +376,7 @@ function artistFormatRequests(tab, lastRow) {
   const sheetId = tab.properties.sheetId;
   const rowCount = tab.properties.gridProperties.rowCount;
   const col = (c) => ({ sheetId, startRowIndex: 1, startColumnIndex: c, endColumnIndex: c + 1 });
-  const body = { sheetId, startRowIndex: 1, startColumnIndex: 0, endColumnIndex: 8 };
+  const body = { sheetId, startRowIndex: 1, startColumnIndex: 0, endColumnIndex: 9 };
   const cell = (range, fmt, fields) => ({ repeatCell: { range, cell: { userEnteredFormat: fmt }, fields } });
   const text = { fontFamily: 'Roboto', fontSize: 10, foregroundColor: rgb('#1f2937') };
   const base = { verticalAlignment: 'MIDDLE', wrapStrategy: 'CLIP', textFormat: text };
@@ -365,7 +394,7 @@ function artistFormatRequests(tab, lastRow) {
         properties: { pixelSize: 34 }, fields: 'pixelSize' } },
     { updateDimensionProperties: { range: { sheetId, dimension: 'ROWS', startIndex: 1, endIndex: Math.max(rowCount, lastRow) },
         properties: { pixelSize: ROW_HEIGHT }, fields: 'pixelSize' } },
-    cell({ sheetId, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 8 }, {
+    cell({ sheetId, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 9 }, {
       backgroundColor: rgb('#111827'), verticalAlignment: 'MIDDLE', horizontalAlignment: 'CENTER',
       textFormat: { ...text, bold: true, foregroundColor: rgb('#ffffff') }
     }, 'userEnteredFormat(backgroundColor,verticalAlignment,horizontalAlignment,textFormat)'),
@@ -376,16 +405,17 @@ function artistFormatRequests(tab, lastRow) {
     cell(col(3), { ...center, numberFormat: { type: 'NUMBER', pattern: '0' }, textFormat: { ...text, bold: true } }, 'userEnteredFormat(horizontalAlignment,numberFormat,textFormat)'),
     cell(col(4), { ...center, numberFormat: { type: 'NUMBER', pattern: '0' }, textFormat: grey }, 'userEnteredFormat(horizontalAlignment,numberFormat,textFormat)'),
     cell(col(5), { ...center, numberFormat: { type: 'NUMBER', pattern: '0.0' } }, 'userEnteredFormat(horizontalAlignment,numberFormat)'),
-    cell(col(6), { ...center, numberFormat: { type: 'NUMBER', pattern: '0.0' }, textFormat: { ...text, bold: true } }, 'userEnteredFormat(horizontalAlignment,numberFormat,textFormat)'),
-    cell(col(7), { textFormat: { ...grey, underline: false } }, 'userEnteredFormat.textFormat'),
+    cell(col(6), { ...center, numberFormat: { type: 'NUMBER', pattern: '0.0' } }, 'userEnteredFormat(horizontalAlignment,numberFormat)'),
+    cell(col(7), { ...center, numberFormat: { type: 'NUMBER', pattern: '0.0' }, textFormat: { ...text, bold: true } }, 'userEnteredFormat(horizontalAlignment,numberFormat,textFormat)'),
+    cell(col(8), { textFormat: { ...grey, underline: false } }, 'userEnteredFormat.textFormat'),
     // Explain the score on hover
-    { updateCells: { range: { sheetId, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 6, endColumnIndex: 7 },
-        rows: [{ values: [{ note: 'Each song adds points to every artist credited on it. A song at your median Elo = 1 point; higher-Elo songs are worth more, lower ones less (but always something). Elo is compared against how spread out your whole list is, so a few points matter more when your songs are tightly packed.' }] }],
+    { updateCells: { range: { sheetId, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 6, endColumnIndex: 8 },
+        rows: [{ values: [{ note: '' }, { note: 'Every song adds points to each artist credited on it, and never takes any away. A song at your median Elo = 1 point, a weak song adds almost nothing, and a great song adds several. Elo is compared against how spread out your whole list is, so the points adjust as your Elos change.' }] }],
         fields: 'note' } },
   ];
 
   if (rowCount > lastRow) {
-    requests.push({ updateCells: { range: { sheetId, startRowIndex: lastRow, endRowIndex: rowCount, startColumnIndex: 0, endColumnIndex: 8 }, fields: 'userEnteredValue' } });
+    requests.push({ updateCells: { range: { sheetId, startRowIndex: lastRow, endRowIndex: rowCount, startColumnIndex: 0, endColumnIndex: 9 }, fields: 'userEnteredValue' } });
   }
 
   const oldRules = (tab.conditionalFormats || []).length;
@@ -400,15 +430,117 @@ function artistFormatRequests(tab, lastRow) {
     medal(3, '#fed7aa', '#9a3412'),
     // Artists with nothing left alive are greyed out
     rule([body], '=AND($A2<>"",$E2=0)', { backgroundColor: rgb('#f9fafb'), textFormat: { foregroundColor: rgb('#9ca3af') } }),
-    { ranges: [col(6)], gradientRule: {
+    { ranges: [col(7)], gradientRule: {
         minpoint: { type: 'MIN', color: rgb('#ffffff') },
         maxpoint: { type: 'MAX', color: rgb('#bbf7d0') } } },
-    { ranges: [col(5)], gradientRule: {
+    // Separate rules so each column is coloured against its own range
+    ...[5, 6].map(c => ({ ranges: [col(c)], gradientRule: {
         minpoint: { type: 'MIN', color: rgb('#fecaca') },
         midpoint: { type: 'PERCENTILE', value: '50', color: rgb('#ffffff') },
-        maxpoint: { type: 'MAX', color: rgb('#bbf7d0') } } },
+        maxpoint: { type: 'MAX', color: rgb('#bbf7d0') } } })),
     rule([body], '=ISEVEN(ROW())', { backgroundColor: rgb('#f5f7fa') }),
   ];
   rules.forEach((r, index) => requests.push({ addConditionalFormatRule: { rule: r, index } }));
+  return requests;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// STATS TAB
+// ─────────────────────────────────────────────────────────────────────────────
+const STATS_TAB = 'Stats';
+const STATS_WIDTHS = [44, 240, 80, 60, 340];
+const STATS_LIST_SIZE = 15;
+// An artist needs this many songs to be in the "best lowest song" list. Otherwise
+// it would just be artists with one song, whose lowest song is also their best.
+const STATS_MIN_SONGS = 3;
+
+function statsLayout(rows) {
+  const elos = rows.map(r => Number(r.elo)).filter(Number.isFinite);
+  const artists = artistStats(rows);
+  const mean = (list) => list.length ? round1(list.reduce((a, b) => a + b, 0) / list.length) : 0;
+  const top = (list, pick) => list
+    .sort((a, b) => Number(pick(b).elo) - Number(pick(a).elo) || b.score - a.score)
+    .slice(0, STATS_LIST_SIZE)
+    .map((a, i) => [i + 1, asText(a.name), Number(pick(a).elo), a.songs, songLink(pick(a))]);
+
+  const values = [], titles = [], headers = [], lists = [];
+  const title = (t) => { titles.push(values.length); values.push([t, '', '', '', '']); };
+  const list = (t, songHeader, body) => {
+    values.push(['', '', '', '', '']);
+    title(t);
+    headers.push(values.length);
+    values.push(['#', 'Artist', 'Elo', 'Songs', songHeader]);
+    lists.push([values.length, values.length + body.length]);
+    values.push(...body);
+  };
+
+  title('Playlist');
+  const summary = [values.length, values.length + 4];
+  values.push(
+    ['', 'Songs', elos.length, '', ''],
+    ['', 'Artists', artists.length, '', ''],
+    ['', 'Average song Elo', mean(elos), '', ''],
+    ['', 'Average artist Elo', mean(artists.map(a => a.eloSum / a.songs)), '', '']
+  );
+  list('Highest-rated best song', 'Best song', top([...artists], a => a.best));
+  list(`Highest-rated lowest song (artists with ${STATS_MIN_SONGS}+ songs)`, 'Lowest song',
+    top(artists.filter(a => a.songs >= STATS_MIN_SONGS), a => a.worst));
+  return { values, titles, headers, lists, summary };
+}
+
+async function syncStatsTab(api, headers, meta, rows) {
+  const layout = statsLayout(rows);
+  const lastRow = layout.values.length;
+  const { tab, error } = await ensureTab(api, headers, meta, STATS_TAB, lastRow, STATS_WIDTHS.length);
+  if (error) return error;
+
+  const range = `'${STATS_TAB}'!A1:E${lastRow}`;
+  const w = await fetch(`${api}/values/${encodeURIComponent(range)}?valueInputOption=USER_ENTERED`,
+    { method: 'PUT', headers, body: JSON.stringify({ values: layout.values }) });
+  if (!w.ok) return 'Could not write Stats: ' + await w.text();
+
+  const f = await fetch(`${api}:batchUpdate`, { method: 'POST', headers,
+    body: JSON.stringify({ requests: statsFormatRequests(tab, layout) }) });
+  return f.ok ? null : 'Stats layout failed: ' + await f.text();
+}
+
+function statsFormatRequests(tab, { values, titles, headers, lists, summary }) {
+  const sheetId = tab.properties.sheetId;
+  const rowCount = tab.properties.gridProperties.rowCount;
+  const area = (r0, r1, c0 = 0, c1 = 5) => ({ sheetId, startRowIndex: r0, endRowIndex: r1, startColumnIndex: c0, endColumnIndex: c1 });
+  const text = { fontFamily: 'Roboto', fontSize: 10, foregroundColor: rgb('#1f2937'), bold: false, underline: false };
+  const grey = { ...text, foregroundColor: rgb('#6b7280') };
+  const fmt = (range, format) => ({ repeatCell: { range,
+    cell: { userEnteredFormat: { verticalAlignment: 'MIDDLE', wrapStrategy: 'CLIP', backgroundColor: rgb('#ffffff'), textFormat: text, ...format } },
+    fields: 'userEnteredFormat(backgroundColor,verticalAlignment,wrapStrategy,textFormat,horizontalAlignment,numberFormat)' } });
+  const elo = { type: 'NUMBER', pattern: '0.0' }, whole = { type: 'NUMBER', pattern: '0' };
+
+  const requests = [
+    { updateSheetProperties: { properties: { sheetId, gridProperties: { hideGridlines: true } }, fields: 'gridProperties(hideGridlines)' } },
+    ...STATS_WIDTHS.map((px, i) => ({ updateDimensionProperties: {
+        range: { sheetId, dimension: 'COLUMNS', startIndex: i, endIndex: i + 1 }, properties: { pixelSize: px }, fields: 'pixelSize' } })),
+    { updateDimensionProperties: { range: { sheetId, dimension: 'ROWS', startIndex: 0, endIndex: values.length }, properties: { pixelSize: 28 }, fields: 'pixelSize' } },
+    fmt(area(0, rowCount), {}),
+    // Summary numbers
+    fmt(area(...summary, 1, 2), { textFormat: grey }),
+    fmt(area(summary[0], summary[0] + 2, 2, 3), { horizontalAlignment: 'CENTER', numberFormat: whole, textFormat: { ...text, fontSize: 12, bold: true } }),
+    fmt(area(summary[0] + 2, summary[1], 2, 3), { horizontalAlignment: 'CENTER', numberFormat: elo, textFormat: { ...text, fontSize: 12, bold: true } }),
+    // The title sits in the narrow first column, so let it run across the row
+    ...titles.map(r => fmt(area(r, r + 1), { wrapStrategy: 'OVERFLOW_CELL', backgroundColor: rgb('#111827'), textFormat: { ...text, fontSize: 11, bold: true, foregroundColor: rgb('#ffffff') } })),
+    ...headers.flatMap(r => [
+      fmt(area(r, r + 1), { backgroundColor: rgb('#e5e7eb'), textFormat: { ...grey, bold: true } }),
+      fmt(area(r, r + 1, 2, 4), { backgroundColor: rgb('#e5e7eb'), horizontalAlignment: 'CENTER', textFormat: { ...grey, bold: true } }),
+    ]),
+    ...lists.filter(([a, b]) => b > a).flatMap(([a, b]) => [
+      fmt(area(a, b, 0, 1), { horizontalAlignment: 'CENTER', textFormat: { ...grey, bold: true } }),
+      fmt(area(a, b, 1, 2), { textFormat: { ...text, bold: true } }),
+      fmt(area(a, b, 2, 3), { horizontalAlignment: 'CENTER', numberFormat: elo, textFormat: { ...text, bold: true } }),
+      fmt(area(a, b, 3, 4), { horizontalAlignment: 'CENTER', numberFormat: whole, textFormat: grey }),
+      fmt(area(a, b, 4, 5), { textFormat: grey }),
+    ]),
+  ];
+  if (rowCount > values.length) {
+    requests.push({ updateCells: { range: area(values.length, rowCount), fields: 'userEnteredValue' } });
+  }
   return requests;
 }
